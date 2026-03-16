@@ -1,0 +1,153 @@
+# Implementation Plan
+
+- [-] 1. Write bug condition exploration test
+  - **Property 1: Bug Condition** - Rate Limit Handling with Retry and Queue
+  - **CRITICAL**: This test MUST FAIL on unfixed code - failure confirms the bug exists
+  - **DO NOT attempt to fix the test or the code when it fails**
+  - **NOTE**: This test encodes the expected behavior - it will validate the fix when it passes after implementation
+  - **GOAL**: Surface counterexamples that demonstrate the bug exists (429 errors with no retry, no queue, no countdown)
+  - **Scoped PBT Approach**: Scope the property to concrete failing cases: 16+ rapid requests within 60 seconds OR mock 429 response
+  - Test that rapid API requests (16+ within 60 seconds) cause 429 errors with no automatic retry mechanism
+  - Test that 429 responses are thrown immediately without exponential backoff (1s, 2s, 4s delays)
+  - Test that subsequent requests after 429 fail immediately (no request queuing)
+  - Test that no countdown timer or user feedback is displayed when rate limit is hit
+  - The test assertions should match the Expected Behavior Properties from design:
+    - ASSERT retryAttempted(result) OR requestQueued(result)
+    - ASSERT countdownDisplayed(result)
+    - ASSERT eventuallySucceeds(result) OR showsInformativeError(result)
+  - Run test on UNFIXED code
+  - **EXPECTED OUTCOME**: Test FAILS (this is correct - it proves the bug exists)
+  - Document counterexamples found:
+    - Example 1: 16th rapid "Test AI" click fails with generic "quota exceeded" message
+    - Example 2: Mock 429 response throws error immediately with no retry attempts
+    - Example 3: No request queuing observed - requests fail permanently
+    - Example 4: No countdown timer displayed in UI
+  - Mark task complete when test is written, run, and failure is documented
+  - _Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 1.6_
+
+- [~] 2. Write preservation property tests (BEFORE implementing fix)
+  - **Property 2: Preservation** - Non-Rate-Limit Behavior
+  - **IMPORTANT**: Follow observation-first methodology
+  - Observe behavior on UNFIXED code for non-buggy inputs (within rate limits, non-429 errors)
+  - Observe: Successful API requests (status 200) process and display responses immediately
+  - Observe: Auth errors (401/403) show existing error messages
+  - Observe: Bad request errors (400) show model name warning
+  - Observe: Safety blocks show existing safety filter message
+  - Observe: Network errors show "cannot reach Gemini API" message
+  - Observe: Normal usage (5-10 requests within 60 seconds) makes immediate API calls with no delays
+  - Write property-based tests capturing observed behavior patterns from Preservation Requirements:
+    - For all successful requests (within rate limits): result equals immediate API response with no added latency
+    - For all non-429 errors: error handling matches existing behavior exactly
+    - For all requests below rate limit threshold: no queuing or artificial delays introduced
+  - Property-based testing generates many test cases (various prompts, system messages, history lengths) for stronger guarantees
+  - Run tests on UNFIXED code
+  - **EXPECTED OUTCOME**: Tests PASS (this confirms baseline behavior to preserve)
+  - Mark task complete when tests are written, run, and passing on unfixed code
+  - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.5, 3.6_
+
+- [~] 3. Fix for Gemini rate limit handling
+
+  - [~] 3.1 Add rate limit tracking state
+    - Create global `rateLimitState` object with properties: `requests` (array of timestamps), `queue` (array of pending request objects), `isProcessing` (boolean flag)
+    - Initialize state at top of script section in 3.html
+    - _Bug_Condition: isBugCondition(input) where input.recentRequests.length >= 15 OR input.apiResponse.status === 429_
+    - _Expected_Behavior: Track request timestamps to enable client-side rate limiting and queue management_
+    - _Preservation: Does not affect existing callGemini behavior until rate limit is exceeded_
+    - _Requirements: 2.1, 2.4, 2.5_
+
+  - [~] 3.2 Create rate limit checker function
+    - Implement `canMakeRequest()` function that filters requests older than 60 seconds and returns true if fewer than 15 requests in window
+    - Use `Date.now()` for timestamp comparison
+    - Clean up old timestamps from `rateLimitState.requests` array
+    - _Bug_Condition: Prevents exceeding 15 requests per 60-second window_
+    - _Expected_Behavior: Returns boolean indicating if new request can be made without hitting rate limit_
+    - _Preservation: Only called before making new requests, does not affect existing request flow_
+    - _Requirements: 2.1, 2.4_
+
+  - [~] 3.3 Create exponential backoff retry logic
+    - Rename existing `callGemini` function to `callGemini_original`
+    - Implement `callGeminiWithRetry(prompt, sys, history, attempt = 0)` function
+    - Catch 429 errors and retry up to 3 times with delays: 1s, 2s, 4s (using `Math.pow(2, attempt) * 1000`)
+    - Re-throw error if not 429 or max retries exceeded
+    - _Bug_Condition: Handles 429 errors with automatic retry instead of immediate failure_
+    - _Expected_Behavior: Implements exponential backoff as specified in design (1s, 2s, 4s delays)_
+    - _Preservation: Non-429 errors are re-thrown immediately with no retry attempts_
+    - _Requirements: 2.2, 2.6_
+
+  - [~] 3.4 Create request queue manager
+    - Implement `processQueue()` function that processes queued requests when rate limit allows
+    - Check `canMakeRequest()` before processing each queued item
+    - Maintain FIFO ordering (shift from front of queue)
+    - Set `isProcessing` flag to prevent concurrent processing
+    - Schedule next processing attempt with `setTimeout(processQueue, 5000)` if queue not empty
+    - Resolve/reject promises for queued requests based on API results
+    - _Bug_Condition: Queues requests when rate limit is exceeded instead of failing immediately_
+    - _Expected_Behavior: Automatically processes queued requests after rate limit window expires_
+    - _Preservation: Only activates when rate limit is hit, does not affect normal request flow_
+    - _Requirements: 2.1, 2.5_
+
+  - [~] 3.5 Wrap callGemini with rate-aware layer
+    - Create new `callGemini(prompt, sys, history)` function that wraps the retry logic
+    - Check `canMakeRequest()` before making API call
+    - If rate limit not exceeded: call `callGeminiWithRetry()` and track timestamp in `rateLimitState.requests`
+    - If rate limit exceeded: queue request with `{ prompt, sys, history, resolve, reject, timestamp }` and return Promise
+    - Call `processQueue()` after queuing to schedule processing
+    - _Bug_Condition: Prevents making requests that would exceed rate limit_
+    - _Expected_Behavior: Transparently handles rate limiting while preserving existing callGemini interface_
+    - _Preservation: Successful requests within rate limits behave exactly as before_
+    - _Requirements: 2.1, 2.4, 2.5_
+
+  - [~] 3.6 Add UI feedback for rate limiting
+    - When queuing request, display message in appropriate UI context (anomaly detection or chat)
+    - Show: "Rate limit reached (15 req/min). Request queued. Processing in Xs..."
+    - Implement countdown timer using `setInterval` that updates every second
+    - Calculate time remaining based on oldest request timestamp in window (60 seconds - elapsed time)
+    - Show suggestion: "Tip: Switch to gemini-2.0-flash-lite (30 req/min) in Settings for higher quota"
+    - Clear countdown and show success message when request is processed
+    - _Bug_Condition: Provides user feedback when rate limit is hit instead of cryptic error_
+    - _Expected_Behavior: Displays countdown timer and actionable guidance as specified in design_
+    - _Preservation: Does not modify UI for successful requests or non-rate-limit errors_
+    - _Requirements: 2.1, 2.3, 2.6_
+
+  - [~] 3.7 Update 429 error message
+    - Change error message from: `'Gemini 429 — quota exceeded. Wait a moment, then retry.'`
+    - Change to: `'Gemini 429 — Rate limit exceeded (15 req/min). Retrying automatically...'`
+    - Include countdown timer in UI showing seconds until next retry attempt
+    - _Bug_Condition: Improves error message clarity when 429 occurs despite retry logic_
+    - _Expected_Behavior: Provides informative error with quota details and retry status_
+    - _Preservation: Only affects 429 error messages, other error messages unchanged_
+    - _Requirements: 2.6_
+
+  - [~] 3.8 Verify bug condition exploration test now passes
+    - **Property 1: Expected Behavior** - Rate Limit Handling with Retry and Queue
+    - **IMPORTANT**: Re-run the SAME test from task 1 - do NOT write a new test
+    - The test from task 1 encodes the expected behavior
+    - When this test passes, it confirms the expected behavior is satisfied
+    - Run bug condition exploration test from step 1
+    - Verify that rapid requests (16+ within 60 seconds) now trigger retry logic or queuing
+    - Verify that 429 responses trigger exponential backoff (1s, 2s, 4s delays)
+    - Verify that requests are queued when rate limit is exceeded
+    - Verify that countdown timer is displayed in UI
+    - **EXPECTED OUTCOME**: Test PASSES (confirms bug is fixed)
+    - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5, 2.6_
+
+  - [~] 3.9 Verify preservation tests still pass
+    - **Property 2: Preservation** - Non-Rate-Limit Behavior
+    - **IMPORTANT**: Re-run the SAME tests from task 2 - do NOT write new tests
+    - Run preservation property tests from step 2
+    - Verify successful requests (within rate limits) still process immediately with no added latency
+    - Verify non-429 errors (400, 401, 403, safety blocks, network errors) still show existing error messages
+    - Verify normal usage (5-10 requests within 60 seconds) has no queuing or artificial delays
+    - Verify custom API keys and model names from Settings are still applied correctly
+    - **EXPECTED OUTCOME**: Tests PASS (confirms no regressions)
+    - Confirm all tests still pass after fix (no regressions)
+    - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.5, 3.6_
+
+- [~] 4. Checkpoint - Ensure all tests pass
+  - Run all bug condition tests and verify they pass (rate limit handling works correctly)
+  - Run all preservation tests and verify they pass (existing behavior unchanged)
+  - Manually test "Test AI" button with rapid clicks (16+ times) to verify UI feedback
+  - Manually test chat assistant with rapid messages (16+ messages) to verify queuing
+  - Verify countdown timer displays correctly and updates every second
+  - Verify queued requests auto-process after rate limit window expires
+  - Ask the user if questions arise or if additional testing is needed
